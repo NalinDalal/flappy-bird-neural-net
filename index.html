@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Flappy Bird — Neuroevolution</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        font-family:
+          Inter,
+          system-ui,
+          Segoe UI,
+          Roboto,
+          Arial;
+        background: linear-gradient(180deg, #74c0fc 0%, #b3e5fc 100%);
+      }
+      #ui {
+        position: fixed;
+        left: 20px;
+        top: 20px;
+        background: rgba(255, 255, 255, 0.95);
+        padding: 16px;
+        border-radius: 12px;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.15);
+        z-index: 10;
+        backdrop-filter: blur(6px);
+      }
+      #ui strong {
+        font-size: 18px;
+      }
+      #ui .muted {
+        opacity: 0.7;
+        font-size: 13px;
+        margin-top: 4px;
+        display: block;
+      }
+      #ui button,
+      #ui input[type="range"] {
+        margin: 6px 4px;
+        padding: 6px 10px;
+        border: none;
+        border-radius: 6px;
+        font-size: 14px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+      #ui button {
+        background: #4dabf7;
+        color: white;
+      }
+      #ui button:hover {
+        background: #339af0;
+      }
+      #ui button:active {
+        transform: scale(0.96);
+      }
+      #ui label {
+        font-size: 13px;
+        margin-left: 6px;
+      }
+      canvas {
+        display: block;
+        margin: 0 auto;
+        background: linear-gradient(#87ceeb, #bfe9ff);
+        border-bottom: 6px solid #8d6e63;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="ui">
+      <strong>Flappy Bird — Neuroevolution</strong>
+      <span class="muted"
+        >Space = manual flap (when playing). Auto = AI population.</span
+      >
+      <div style="margin-top: 10px">
+        <button id="btnPlay">🎮 Play</button>
+        <button id="btnAuto">🤖 Start Auto-train</button>
+        <button id="btnStep">⏭️ Step Gen</button>
+        <button id="btnSave">💾 Save Best</button>
+        <button id="btnLoad">📂 Load Best</button>
+      </div>
+      <div style="margin-top: 10px">
+        <label
+          >⚡ Speed <input id="speed" type="range" min="1" max="8" value="2"
+        /></label>
+      </div>
+      <div style="margin-top: 12px; font-size: 14px">
+        🧬 Gen: <span id="gen">0</span><br />
+        🏆 Best: <span id="bestScore">0</span><br />
+        🐦 Alive: <span id="alive">0</span><br />
+        ⭐ Alive Best: <span id="aliveBest">0</span>
+      </div>
+    </div>
+
+    <canvas id="c" width="600" height="800"></canvas>
+
+    <script>
+      // ------------------------------------------------------------------
+      // Single-file Flappy Bird + Neuroevolution
+      // - Run locally by opening this file in your browser
+      // - Controls: Space to flap (when not in auto-train)
+      // - Use "Start Auto-train" to evolve a population that learns to play
+      // - Speed slider increases simulation ticks per animation frame
+      // ------------------------------------------------------------------
+
+      // --- Utilities ---
+      function rand(min = 0, max = 1) {
+        return Math.random() * (max - min) + min;
+      }
+      function choice(a) {
+        return a[Math.floor(Math.random() * a.length)];
+      }
+      function clamp(x, a, b) {
+        return Math.max(a, Math.min(b, x));
+      }
+
+      // --- Simple feedforward network representation ---
+      class NN {
+        // architecture: [inputs, hidden..., outputs]
+        constructor(arch, weights) {
+          this.arch = arch.slice();
+          this.weights = weights || NN.randomWeights(arch);
+        }
+        static randomWeights(arch) {
+          const w = [];
+          for (let i = 1; i < arch.length; i++) {
+            // bias included as extra weight
+            w.push(
+              Array.from({ length: arch[i] * (arch[i - 1] + 1) }, () =>
+                rand(-1, 1),
+              ),
+            );
+          }
+          return w;
+        }
+        copy() {
+          return new NN(
+            this.arch,
+            this.weights.map((arr) => arr.slice()),
+          );
+        }
+        feed(inputs) {
+          let a = inputs.slice();
+          for (let layer = 0; layer < this.weights.length; layer++) {
+            const next = [];
+            const W = this.weights[layer];
+            const inSize = this.arch[layer];
+            const outSize = this.arch[layer + 1];
+            for (let o = 0; o < outSize; o++) {
+              let sum = 0;
+              for (let i = 0; i < inSize; i++)
+                sum += a[i] * W[o * (inSize + 1) + i];
+              // bias
+              sum += W[o * (inSize + 1) + inSize] * 1;
+              // activation - tanh for hidden, sigmoid for last
+              if (layer < this.weights.length - 1) next.push(Math.tanh(sum));
+              else next.push(1 / (1 + Math.exp(-sum)));
+            }
+            a = next;
+          }
+          return a;
+        }
+        static crossover(a, b) {
+          // single-point crossover on flattened weights
+          const wa = a.weights.map((x) => x.slice());
+          const wb = b.weights.map((x) => x.slice());
+          for (let layer = 0; layer < wa.length; layer++) {
+            const L = wa[layer].length;
+            const cp = Math.floor(Math.random() * L);
+            for (let i = cp; i < L; i++) wa[layer][i] = wb[layer][i];
+          }
+          return new NN(a.arch, wa);
+        }
+        mutate(rate = 0.1, scale = 0.5) {
+          for (let layer = 0; layer < this.weights.length; layer++) {
+            for (let i = 0; i < this.weights[layer].length; i++) {
+              if (Math.random() < rate)
+                this.weights[layer][i] += rand(-scale, scale);
+            }
+          }
+        }
+      }
+
+      // --- Game objects ---
+      const canvas = document.getElementById("c");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width,
+        H = canvas.height;
+
+      class Bird {
+        constructor(brain) {
+          this.x = 120;
+          this.y = H / 2;
+          this.r = 12;
+          this.vel = 0;
+          this.alive = true;
+          this.score = 0;
+          this.fitness = 0;
+          this.brain = brain ? brain.copy() : new NN([5, 8, 1]);
+          this.color = `hsl(${Math.floor(rand() * 360)},60%,50%)`;
+        }
+        flap() {
+          this.vel = -6;
+        }
+        think(pipes) {
+          // find next pipe
+          let next = null;
+          for (const p of pipes)
+            if (p.x + p.w > this.x - this.r) {
+              next = p;
+              break;
+            }
+          if (!next) return;
+          // inputs: y, vel, next.x-dist, next.topGapY, next.bottomGapY
+          const dx = (next.x - this.x) / W;
+          const gapCenter = (next.gapY + next.gapY + next.gapH) / 2;
+          const dy = (gapCenter - this.y) / H;
+          const inputs = [
+            this.y / H,
+            this.vel / 10,
+            dx,
+            next.gapY / H,
+            next.gapH / H,
+          ];
+          const out = this.brain.feed(inputs)[0];
+          if (out > 0.5) this.flap();
+        }
+        update(dt) {
+          this.vel += 0.35;
+          this.y += this.vel;
+          this.score += dt;
+          if (this.y > H - this.r) {
+            this.alive = false;
+          }
+          if (this.y < this.r) {
+            this.y = this.r;
+            this.vel = 0;
+          }
+        }
+        draw(ctx, alpha = 1) {
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.translate(this.x, this.y);
+          ctx.beginPath();
+          ctx.arc(0, 0, this.r, 0, Math.PI * 2);
+          ctx.fillStyle = this.color;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      class Pipe {
+        constructor(x) {
+          this.x = x;
+          this.w = 60;
+          this.gapH = 160;
+          this.gapY = rand(120, H - 120 - this.gapH);
+          this.passed = false;
+        }
+        update(spd) {
+          this.x -= spd;
+        }
+        draw(ctx) {
+          ctx.fillStyle = "#2b8a3e";
+          // top
+          ctx.fillRect(this.x, 0, this.w, this.gapY);
+          // bottom
+          ctx.fillRect(
+            this.x,
+            this.gapY + this.gapH,
+            this.w,
+            H - this.gapY - this.gapH,
+          );
+        }
+        collides(b) {
+          if (b.x + b.r < this.x || b.x - b.r > this.x + this.w) return false;
+          if (b.y - b.r < this.gapY || b.y + b.r > this.gapY + this.gapH)
+            return true;
+          return false;
+        }
+      }
+
+      // --- Simulation / Evolution ---
+      let population = [];
+      let POP = 200;
+      let pipes = [];
+      let frameCount = 0;
+      let pipeSpawnTimer = 0;
+      let speedMultiplier = 2;
+      let auto = false;
+      let manualMode = true;
+      let generation = 0;
+      let bestScoreEver = 0;
+      let aliveBestScore = 0;
+      let simSpeed = 2;
+
+      function initPopulation() {
+        population = [];
+        for (let i = 0; i < POP; i++) population.push(new Bird());
+      }
+
+      function resetSim(forAuto = false) {
+        pipes = [new Pipe(W + 120), new Pipe(W + 120 + 220)];
+        frameCount = 0;
+        pipeSpawnTimer = 0;
+        for (const b of population) {
+          b.x = 120;
+          b.y = H / 2;
+          b.vel = 0;
+          b.alive = true;
+          b.score = 0;
+        }
+      }
+
+      function nextGeneration() {
+        generation++;
+        // compute fitness by score (survival time + passed pipes)
+        population.forEach((b) => (b.fitness = b.score));
+        const sorted = population.slice().sort((a, b) => b.fitness - a.fitness);
+        const top = Math.max(1, Math.floor(POP * 0.12));
+        const newPop = [];
+        // keep best as champion
+        newPop.push(sorted[0].brain.copy());
+        // elite copy
+        for (let i = 0; i < top - 1; i++) newPop.push(sorted[i].brain.copy());
+        // create children
+        while (newPop.length < POP) {
+          const p1 = tournament(sorted);
+          const p2 = tournament(sorted);
+          let child = NN.crossover(p1.brain, p2.brain);
+          child.mutate(0.12, 0.6);
+          newPop.push(child);
+        }
+        // replace population
+        population = newPop.map((w) => new Bird(w));
+        resetSim(true);
+      }
+
+      function tournament(sorted) {
+        // pick 4 random and choose best
+        const candidates = [];
+        for (let i = 0; i < 4; i++) candidates.push(choice(sorted));
+        candidates.sort((a, b) => b.fitness - a.fitness);
+        return candidates[0];
+      }
+
+      // --- Main loop ---
+      function updateTick() {
+        const spd = 2 * speedMultiplier;
+        frameCount++;
+        pipeSpawnTimer += 1;
+        if (pipeSpawnTimer > 90) {
+          pipes.push(new Pipe(W + 60));
+          pipeSpawnTimer = 0;
+        }
+        // update pipes
+        for (const p of pipes) p.update(spd);
+        if (pipes.length > 6) pipes.shift();
+
+        let anyAlive = false;
+        for (const b of population) {
+          if (!b.alive) continue;
+          anyAlive = true;
+          if (!manualMode) b.think(pipes);
+          b.update(1);
+          // collisions
+          for (const p of pipes)
+            if (p.collides(b)) {
+              b.alive = false;
+            }
+          // scoring
+          for (const p of pipes) {
+            if (!p.passed && p.x + p.w < b.x) {
+              p.passed = true;
+              b.score += 50;
+            }
+          }
+        }
+
+        // track bests
+        const aliveCount = population.filter((x) => x.alive).length;
+        document.getElementById("alive").innerText = aliveCount;
+        const bestAlive = Math.max(...population.map((p) => p.score));
+        document.getElementById("aliveBest").innerText = Math.floor(bestAlive);
+
+        if (!anyAlive) {
+          // capture top score
+          const best = population.reduce(
+            (a, b) => (a.fitness && a.fitness > b.fitness ? a : b),
+            population[0],
+          );
+          bestScoreEver = Math.max(bestScoreEver, Math.floor(best.fitness));
+          document.getElementById("bestScore").innerText =
+            Math.floor(bestScoreEver);
+          // produce next gen
+          nextGeneration();
+          document.getElementById("gen").innerText = generation;
+        }
+      }
+
+      function draw() {
+        // background
+        ctx.clearRect(0, 0, W, H);
+        // ground
+        ctx.fillStyle = "#d49b4d";
+        ctx.fillRect(0, H - 60, W, 60);
+        // pipes
+        for (const p of pipes) p.draw(ctx);
+        // birds
+        for (const b of population) {
+          if (b.alive) b.draw(ctx, 0.9);
+        }
+        // draw champion larger
+        const champ = population.slice().sort((a, b) => b.score - a.score)[0];
+        if (champ) champ.draw(ctx, 1);
+
+        // HUD
+        ctx.fillStyle = "rgba(0,0,0,0.7)";
+        ctx.font = "16px sans-serif";
+        ctx.fillText("Generation: " + generation, 12, 22);
+        ctx.fillText("Population: " + POP, 12, 42);
+      }
+
+      // driver
+      initPopulation();
+      resetSim();
+
+      let last = performance.now();
+      function frame() {
+        const now = performance.now();
+        const dt = now - last;
+        last = now;
+        const speed = Number(document.getElementById("speed").value);
+        for (let i = 0; i < speed; i++) updateTick();
+        draw();
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+
+      // --- UI ---
+      document.getElementById("btnPlay").addEventListener("click", () => {
+        auto = false;
+        manualMode = true;
+        population = [new Bird()]; // single manual bird
+        resetSim();
+        document.getElementById("alive").innerText = 1;
+      });
+      document.getElementById("btnAuto").addEventListener("click", () => {
+        auto = !auto;
+        if (auto) {
+          document.getElementById("btnAuto").innerText = "Stop Auto-train";
+          manualMode = false;
+          initPopulation();
+          resetSim(true);
+        } else {
+          document.getElementById("btnAuto").innerText = "Start Auto-train";
+        }
+      });
+      document.getElementById("btnStep").addEventListener("click", () => {
+        nextGeneration();
+        document.getElementById("gen").innerText = generation;
+      });
+      document.getElementById("speed").addEventListener("input", (e) => {});
+
+      // keyboard for manual play
+      window.addEventListener("keydown", (e) => {
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (manualMode && population[0]) population[0].flap();
+          else if (!manualMode) {
+            /* ignore in auto */
+          }
+        }
+      });
+
+      // save/load champion brain
+      document.getElementById("btnSave").addEventListener("click", () => {
+        const champ = population.slice().sort((a, b) => b.score - a.score)[0];
+        if (!champ) return alert("No champion yet");
+        localStorage.setItem(
+          "flappy_champ",
+          JSON.stringify({
+            arch: champ.brain.arch,
+            weights: champ.brain.weights,
+          }),
+        );
+        alert("Saved champion to localStorage");
+      });
+      document.getElementById("btnLoad").addEventListener("click", () => {
+        const data = localStorage.getItem("flappy_champ");
+        if (!data) return alert("No save found");
+        const obj = JSON.parse(data);
+        population = [new Bird(new NN(obj.arch, obj.weights))];
+        manualMode = false;
+        auto = false;
+        alert("Loaded champion as single player (manual control disabled)");
+      });
+
+      // toggle auto-run on by default to show evolution
+      //document.getElementById('btnAuto').click()
+    </script>
+  </body>
+</html>
